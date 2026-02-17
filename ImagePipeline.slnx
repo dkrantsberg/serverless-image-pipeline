@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ImagePipeline.Common/ImagePipeline.Common.csproj" />
+    <Project Path="src/ImagePipeline.NotifyFunction/ImagePipeline.NotifyFunction.csproj" />
+    <Project Path="src/ImagePipeline.ProcessFunction/ImagePipeline.ProcessFunction.csproj" />
+    <Project Path="src/ImagePipeline.UploadFunction/ImagePipeline.UploadFunction.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ImagePipeline.ProcessFunction.Tests/ImagePipeline.ProcessFunction.Tests.csproj" />
+    <Project Path="tests/ImagePipeline.UploadFunction.Tests/ImagePipeline.UploadFunction.Tests.csproj" />
+  </Folder>
+</Solution>

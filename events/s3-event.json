@@ -1,0 +1,23 @@
+{
+  "Records": [
+    {
+      "eventVersion": "2.1",
+      "eventSource": "aws:s3",
+      "awsRegion": "us-east-1",
+      "eventTime": "2025-01-01T12:00:00.000Z",
+      "eventName": "ObjectCreated:Put",
+      "s3": {
+        "bucket": {
+          "name": "source-images",
+          "arn": "arn:aws:s3:::source-images"
+        },
+        "object": {
+          "key": "00000000-0000-0000-0000-000000000001/sample.jpg",
+          "size": 1024,
+          "eTag": "abc123",
+          "contentType": "image/jpeg"
+        }
+      }
+    }
+  ]
+}

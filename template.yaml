@@ -1,0 +1,225 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Serverless image processing pipeline - upload, resize/crop, notify
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Description: Email address for SNS notifications (success and failure)
+  StageName:
+    Type: String
+    Default: prod
+    Description: API Gateway stage name
+
+Globals:
+  Function:
+    Runtime: dotnet10
+    MemorySize: 512
+    Timeout: 60
+
+Resources:
+  SourceBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: ImageProcessingQueuePolicy
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-source-${AWS::AccountId}'
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: s3:ObjectCreated:*
+            Queue: !GetAtt ImageProcessingQueue.Arn
+
+  ProcessedBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-processed-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        IgnorePublicAcls: false
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+
+  ProcessedBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ProcessedBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: PublicReadGetObject
+            Effect: Allow
+            Principal: '*'
+            Action: 's3:GetObject'
+            Resource: !Sub '${ProcessedBucket.Arn}/*'
+
+  ImageProcessingDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-image-processing-dlq'
+
+  ImageProcessingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-image-processing-queue'
+      VisibilityTimeout: 1800
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ImageProcessingDLQ.Arn
+        maxReceiveCount: 3
+
+  ImageProcessingQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt ImageProcessingQueue.Arn
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:aws:s3:::${AWS::StackName}-source-${AWS::AccountId}'
+      Queues:
+        - !Ref ImageProcessingQueue
+
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-image-notifications'
+
+  NotificationSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  UploadApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub '${AWS::StackName}-upload-api'
+      StageName: !Ref StageName
+      Auth:
+        ApiKeyRequired: true
+      Cors:
+        AllowMethods: "'POST,OPTIONS'"
+        AllowHeaders: "'Content-Type,x-api-key'"
+        AllowOrigin: "'*'"
+      BinaryMediaTypes:
+        - 'multipart/form-data'
+
+  UploadApiKey:
+    Type: AWS::ApiGateway::ApiKey
+    Properties:
+      Name: !Sub '${AWS::StackName}-upload-api-key'
+      Enabled: true
+
+  UploadUsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    DependsOn: UploadApiStage
+    Properties:
+      UsagePlanName: !Sub '${AWS::StackName}-upload-usage-plan'
+      ApiStages:
+        - ApiId: !Ref UploadApi
+          Stage: !Ref StageName
+
+  UploadUsagePlanKey:
+    Type: AWS::ApiGateway::UsagePlanKey
+    Properties:
+      KeyId: !Ref UploadApiKey
+      KeyType: API_KEY
+      UsagePlanId: !Ref UploadUsagePlan
+
+  UploadFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-upload'
+      CodeUri: src/ImagePipeline.UploadFunction/
+      Handler: ImagePipeline.UploadFunction::ImagePipeline.UploadFunction.Function::FunctionHandler
+      Timeout: 60
+      Environment:
+        Variables:
+          SOURCE_BUCKET_NAME: !Ref SourceBucket
+      Events:
+        Upload:
+          Type: Api
+          Properties:
+            RestApiId: !Ref UploadApi
+            Path: /upload
+            Method: POST
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref SourceBucket
+
+  ProcessFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-process'
+      CodeUri: src/ImagePipeline.ProcessFunction/
+      Handler: ImagePipeline.ProcessFunction::ImagePipeline.ProcessFunction.Function::FunctionHandler
+      Timeout: 300
+      MemorySize: 1024
+      Environment:
+        Variables:
+          SOURCE_BUCKET_NAME: !Ref SourceBucket
+          PROCESSED_BUCKET_NAME: !Ref ProcessedBucket
+          NOTIFICATION_TOPIC_ARN: !Ref NotificationTopic
+          EVENT_BUS_NAME: default
+      Events:
+        SqsTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ImageProcessingQueue.Arn
+            BatchSize: 1
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref SourceBucket
+        - S3CrudPolicy:
+            BucketName: !Ref ProcessedBucket
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt NotificationTopic.TopicName
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: events:PutEvents
+              Resource: '*'
+
+  NotifyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-notify-dlq'
+      CodeUri: src/ImagePipeline.NotifyFunction/
+      Handler: ImagePipeline.NotifyFunction::ImagePipeline.NotifyFunction.Function::FunctionHandler
+      Timeout: 30
+      Environment:
+        Variables:
+          NOTIFICATION_TOPIC_ARN: !Ref NotificationTopic
+      Events:
+        DlqTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ImageProcessingDLQ.Arn
+            BatchSize: 1
+      Policies:
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt NotificationTopic.TopicName
+
+Outputs:
+  UploadApiUrl:
+    Description: Upload API base URL (POST /upload with x-api-key header)
+    Value: !Sub 'https://${UploadApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}/upload'
+    Export:
+      Name: !Sub '${AWS::StackName}-UploadApiUrl'
+  SourceBucketName:
+    Value: !Ref SourceBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-SourceBucketName'
+  ProcessedBucketName:
+    Value: !Ref ProcessedBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-ProcessedBucketName'
+  ApiKeyId:
+    Description: API Key ID (retrieve value in API Gateway console or via CLI)
+    Value: !Ref UploadApiKey
+    Export:
+      Name: !Sub '${AWS::StackName}-ApiKeyId'
